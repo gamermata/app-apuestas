@@ -1,0 +1,468 @@
+import React, { useState, useEffect } from 'react';
+import { 
+  Trophy, 
+  CalendarDays, 
+  LineChart, 
+  Users, 
+  DollarSign, 
+  CheckCircle, 
+  XCircle, 
+  BrainCircuit, 
+  Activity, 
+  PlayCircle, 
+  Sparkles, 
+  Loader2, 
+  FileText, 
+  X 
+} from 'lucide-react';
+
+// Configuración básica (vacía para el entorno de ejecución)
+const apiKey = "";
+
+// --- DATOS SIMULADOS ---
+const inicialGames = [
+  { id: 1, home: "NYY", away: "BOS", time: "19:05", status: "En progreso (Inning 6)", score: "NYY 4 - BOS 2", betPlaced: true, betAmount: 50 },
+  { id: 2, home: "LAD", away: "SF", time: "22:10", status: "Por empezar", score: "0 - 0", betPlaced: false, betAmount: 0 },
+  { id: 3, home: "HOU", away: "TEX", time: "20:00", status: "Finalizado", score: "HOU 5 - TEX 1", betPlaced: true, betAmount: 100 },
+  { id: 4, home: "ATL", away: "PHI", time: "18:30", status: "En progreso (Inning 8)", score: "ATL 1 - PHI 1", betPlaced: false, betAmount: 0 }
+];
+
+const inicialHistory = [
+  { id: 101, date: "05/05/2026", game: "SD vs COL", result: "Ganada", detail: "Por 1 carrera (Error del SS en 9no)", amount: 85, aiAccurate: true },
+  { id: 102, date: "04/05/2026", game: "BAL vs TOR", result: "Perdida", detail: "Bullpen colapsó en el 8vo", amount: -50, aiAccurate: false },
+  { id: 103, date: "03/05/2026", game: "SEA vs OAK", result: "Ganada", detail: "Blanqueada de pitcheo abridor", amount: 120, aiAccurate: true },
+];
+
+const aiPicksData = [
+  { id: 1, game: "LAD vs SF", pick: "LAD a Ganar (ML)", confidence: "88%", odds: "-150", stats: "LAD (20-5), SF (12-13). Pitcher: Yamamoto vs Webb." },
+  { id: 2, game: "ATL vs PHI", pick: "Under 7.5 Carreras", confidence: "82%", odds: "-110", stats: "ATL (ERA 3.1), PHI (ERA 3.4). Clima: Viento 15mph hacia adentro." },
+  { id: 3, game: "BAL vs TOR", pick: "BAL Run Line (-1.5)", confidence: "75%", odds: "+120", stats: "BAL (Últimos 10: 8-2). TOR Bullpen cansado (30 IP en 3 días)." }
+];
+
+const pitchersData = [
+  { name: "Tarik Skubal", team: "DET", era: "2.10", trend: "Gana el 85% de sus salidas en casa. Promedia 8.5 ponches por juego. Apuesta segura al Under 0.5 carreras en 1er Inning." },
+  { name: "Zack Wheeler", team: "PHI", era: "2.35", trend: "Excelente control (BB/9 muy bajo). Rara vez permite HR. Efectivo en juegos de día." },
+  { name: "Gerrit Cole", team: "NYY", era: "2.80", trend: "Suele recibir apoyo ofensivo masivo de su equipo (+5 carreras por salida). Cuidado en estadios pequeños." }
+];
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState('dashboard');
+  const [bankroll, setBankroll] = useState(1250);
+  const [games, setGames] = useState(inicialGames);
+  const [history, setHistory] = useState(inicialHistory);
+  const [showBetModal, setShowBetModal] = useState(false);
+  const [selectedGame, setSelectedGame] = useState(null);
+  const [betAmountInput, setBetAmountInput] = useState('');
+  
+  // Estados para Gemini
+  const [loadingAI, setLoadingAI] = useState(null);
+  const [aiInsights, setAiInsights] = useState({});
+  const [performanceReport, setPerformanceReport] = useState("");
+
+  // Función para llamar a Gemini con Reintentos y Exponencial Backoff
+  const callGemini = async (prompt, systemPrompt = "Eres un experto analista de sabermetría y apuestas de la MLB. Responde con resúmenes útiles y directos al grano.") => {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+    const payload = {
+      contents: [{ parts: [{ text: prompt }] }],
+      systemInstruction: { parts: [{ text: systemPrompt }] }
+    };
+
+    let delay = 1000;
+    for (let i = 0; i < 5; i++) {
+      try {
+        const response = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const result = await response.json();
+        return result.candidates?.[0]?.content?.parts?.[0]?.text;
+      } catch (error) {
+        if (i === 4) throw error;
+        await new Promise(resolve => setTimeout(resolve, delay));
+        delay *= 2;
+      }
+    }
+  };
+
+  // Característica Gemini 1: Analizar Pick específico
+  const analyzePick = async (pickId) => {
+    setLoadingAI(pickId);
+    const pick = aiPicksData.find(p => p.id === pickId);
+    const prompt = `Resumen útil de 2 párrafos sobre este pronóstico MLB: Juego ${pick.game}, Apuesta: ${pick.pick}, Estadísticas: ${pick.stats}.`;
+    
+    try {
+      const insight = await callGemini(prompt);
+      setAiInsights(prev => ({ ...prev, [pickId]: insight }));
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setLoadingAI(null);
+    }
+  };
+
+  const closePickInsight = (pickId) => {
+    setAiInsights(prev => {
+      const newState = { ...prev };
+      delete newState[pickId];
+      return newState;
+    });
+  };
+
+  // Característica Gemini 2: Generar Reporte de Rendimiento
+  const generateReport = async () => {
+    setLoadingAI('report');
+    const historyText = history.map(h => `${h.date}: ${h.game} (${h.result}) - ${h.detail}`).join('\n');
+    const prompt = `Analiza mi bankroll ($${bankroll}) y este historial:\n${historyText}\nDame un resumen útil con 2 puntos de mejora y una recomendación para mañana.`;
+    
+    try {
+      const report = await callGemini(prompt, "Eres un coach de bankroll MLB. Da respuestas cortas y útiles.");
+      setPerformanceReport(report);
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setLoadingAI(null);
+    }
+  };
+
+  // Simulador de actualización en tiempo real de los juegos
+  useEffect(() => {
+    const interval = setInterval(() => {
+      setGames(prevGames => prevGames.map(game => {
+        if (game.status.includes('En progreso')) {
+          const [home, away] = game.score.split(' - ');
+          const homeRuns = parseInt(home.replace(/\D/g, ''));
+          const awayRuns = parseInt(away.replace(/\D/g, ''));
+          
+          if (Math.random() > 0.8) {
+            const teamScored = Math.random() > 0.5;
+            return {
+              ...game,
+              score: teamScored ? `${game.home} ${homeRuns + 1} - ${game.away} ${awayRuns}` : `${game.home} ${homeRuns} - ${game.away} ${awayRuns + 1}`
+            };
+          }
+        }
+        return game;
+      }));
+    }, 5000);
+    return () => clearInterval(interval);
+  }, []);
+
+  const handlePlaceBet = (e) => {
+    e.preventDefault();
+    const amount = parseInt(betAmountInput);
+    if (amount > 0 && amount <= bankroll) {
+      setBankroll(prev => prev - amount);
+      setGames(prevGames => prevGames.map(g => 
+        g.id === selectedGame.id ? { ...g, betPlaced: true, betAmount: amount } : g
+      ));
+      setShowBetModal(false);
+      setBetAmountInput('');
+    }
+  };
+
+  const calculateAIAccuracy = () => {
+    const aiGames = history.filter(h => h.aiAccurate !== undefined);
+    const correct = aiGames.filter(h => h.aiAccurate).length;
+    return Math.round((correct / aiGames.length) * 100) || 0;
+  };
+
+  // --- RENDERS ---
+
+  const renderDashboard = () => (
+    <div className="animate-fadeIn">
+      <div className="flex justify-between items-center mb-6">
+        <h2 className="text-2xl font-bold flex items-center gap-2"><Activity className="text-blue-400" /> Juegos de Hoy (En Vivo)</h2>
+        <span className="bg-red-500/20 text-red-400 px-3 py-1 rounded-full text-sm font-semibold flex items-center gap-2 animate-pulse">
+          <div className="w-2 h-2 bg-red-500 rounded-full"></div> LIVE API SIMULADA
+        </span>
+      </div>
+      
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-2 gap-6">
+        {games.map(game => (
+          <div key={game.id} className="bg-slate-800 p-5 rounded-xl border border-slate-700 shadow-lg relative overflow-hidden transition-all hover:border-blue-500/30">
+            {game.betPlaced && (
+              <div className="absolute top-0 right-0 bg-emerald-500 text-white text-xs font-bold px-3 py-1 rounded-bl-lg">
+                Apuesta Activa: ${game.betAmount}
+              </div>
+            )}
+            <div className="flex justify-between items-center border-b border-slate-700 pb-3 mb-3 mt-2">
+              <span className="text-slate-400 text-sm flex items-center gap-1"><CalendarDays size={14}/> {game.time}</span>
+              <span className={`text-sm font-semibold ${game.status === 'Finalizado' ? 'text-slate-400' : 'text-blue-400'}`}>
+                {game.status}
+              </span>
+            </div>
+            
+            <div className="flex justify-between items-center mb-4">
+              <div className="text-center w-1/3">
+                <div className="text-3xl font-black text-slate-200">{game.home}</div>
+              </div>
+              <div className="text-center w-1/3">
+                <div className="text-xl font-bold bg-slate-900 px-4 py-2 rounded-lg border border-slate-700">
+                  {game.score.split('-')[0].replace(/\D/g, '')} - {game.score.split('-')[1].replace(/\D/g, '')}
+                </div>
+              </div>
+              <div className="text-center w-1/3">
+                <div className="text-3xl font-black text-slate-200">{game.away}</div>
+              </div>
+            </div>
+
+            <div className="mt-4">
+              {!game.betPlaced && game.status !== 'Finalizado' ? (
+                <button 
+                  onClick={() => { setSelectedGame(game); setShowBetModal(true); }}
+                  className="w-full bg-blue-600 hover:bg-blue-500 text-white py-2 rounded-lg font-semibold transition-colors"
+                >
+                  Registrar Apuesta
+                </button>
+              ) : game.betPlaced ? (
+                <button className="w-full bg-slate-700 text-emerald-400 py-2 rounded-lg font-semibold cursor-default flex justify-center items-center gap-2">
+                  <CheckCircle size={18} /> Registrada
+                </button>
+              ) : (
+                <button className="w-full bg-slate-700 text-slate-400 py-2 rounded-lg font-semibold cursor-not-allowed">
+                  Juego Terminado
+                </button>
+              )}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+
+  const renderAnalisis = () => (
+    <div className="animate-fadeIn">
+      <h2 className="text-2xl font-bold mb-6 flex items-center gap-2"><BrainCircuit className="text-purple-400" /> Análisis IA - Día Siguiente</h2>
+      
+      <div className="space-y-6">
+        {aiPicksData.map((pick, index) => (
+          <div key={pick.id} className="bg-slate-800 rounded-xl border border-slate-700 overflow-hidden shadow-xl">
+            <div className="p-5 flex flex-col md:flex-row gap-6 items-center">
+              <div className="flex-shrink-0 text-center bg-slate-900 p-4 rounded-lg border border-slate-600 w-full md:w-32">
+                <div className="text-slate-400 text-xs font-bold uppercase">Pick #{index + 1}</div>
+                <div className="text-2xl font-black text-purple-400 my-1">{pick.confidence}</div>
+                <div className="text-slate-500 text-xs">Confianza</div>
+              </div>
+              
+              <div className="flex-grow">
+                <div className="flex justify-between items-start mb-2">
+                  <h3 className="text-xl font-bold text-white">{pick.game}</h3>
+                  <span className="bg-slate-700 text-slate-300 px-3 py-1 rounded text-sm font-mono">{pick.odds}</span>
+                </div>
+                <div className="text-emerald-400 font-semibold text-lg mb-2 flex items-center gap-2">
+                  <PlayCircle size={16} /> {pick.pick}
+                </div>
+                <p className="text-slate-400 text-xs font-mono">{pick.stats}</p>
+              </div>
+
+              <div className="flex flex-col gap-2 w-full md:w-auto">
+                <button 
+                  onClick={() => analyzePick(pick.id)}
+                  disabled={loadingAI === pick.id}
+                  className="w-full md:w-auto bg-slate-900 hover:bg-slate-850 text-purple-400 border border-purple-500/50 px-4 py-2 rounded-lg font-bold flex items-center justify-center gap-2 transition-all disabled:opacity-50"
+                >
+                  {loadingAI === pick.id ? <Loader2 className="animate-spin" size={18}/> : <Sparkles size={18}/>}
+                  ✨ Análisis de IA
+                </button>
+                 <button 
+                  onClick={() => alert(`Apuesta registrada: ${pick.pick}`)}
+                  className="w-full md:w-auto bg-purple-600 hover:bg-purple-500 text-white px-6 py-2 rounded-lg font-bold shadow-lg"
+                >
+                  Apostar
+                </button>
+              </div>
+            </div>
+            
+            {aiInsights[pick.id] && (
+              <div className="bg-slate-900/80 p-4 border-t border-purple-500/20 text-sm text-slate-300 animate-slideDown relative">
+                <button 
+                  onClick={() => closePickInsight(pick.id)}
+                  className="absolute top-3 right-3 text-slate-500 hover:text-white transition-colors p-1"
+                >
+                  <X size={16} />
+                </button>
+                <div className="font-bold text-purple-400 mb-1 flex items-center gap-1">
+                  <BrainCircuit size={14}/> Resumen Útil:
+                </div>
+                <div className="pr-6">
+                  {aiInsights[pick.id]}
+                </div>
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+
+  const renderHistorial = () => (
+    <div className="animate-fadeIn">
+      <div className="flex flex-col md:flex-row justify-between items-start md:items-center mb-6 gap-4">
+        <h2 className="text-2xl font-bold flex items-center gap-2"><LineChart className="text-emerald-400" /> Rendimiento y Bankroll</h2>
+        <button 
+          onClick={generateReport}
+          disabled={loadingAI === 'report'}
+          className="bg-emerald-600 hover:bg-emerald-500 text-white px-6 py-2 rounded-lg font-bold flex items-center gap-2 shadow-lg transition-all disabled:opacity-50"
+        >
+          {loadingAI === 'report' ? <Loader2 className="animate-spin" size={20}/> : <FileText size={20}/>}
+          ✨ Coach IA
+        </button>
+      </div>
+
+      {performanceReport && (
+        <div className="bg-emerald-900/20 border border-emerald-500/30 p-6 rounded-xl mb-8 animate-slideDown relative">
+          <button 
+            onClick={() => setPerformanceReport("")}
+            className="absolute top-4 right-4 text-emerald-500 hover:text-white transition-colors p-1"
+          >
+            <X size={20} />
+          </button>
+          <h3 className="text-emerald-400 font-bold flex items-center gap-2 mb-3">
+            <Sparkles size={18}/> Resumen Estratégico
+          </h3>
+          <div className="text-slate-300 text-sm whitespace-pre-wrap leading-relaxed pr-8">
+            {performanceReport}
+          </div>
+        </div>
+      )}
+      
+      {/* Top Stats */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-8">
+        <div className="bg-slate-800 p-6 rounded-xl border border-slate-700 text-center">
+          <div className="text-slate-400 text-sm font-semibold mb-1 text-center">Bankroll Actual</div>
+          <div className="text-4xl font-black text-emerald-400 flex items-center justify-center gap-1">
+            <DollarSign size={32} />{bankroll}
+          </div>
+        </div>
+        <div className="bg-slate-800 p-6 rounded-xl border border-slate-700 text-center">
+          <div className="text-slate-400 text-sm font-semibold mb-1 text-center">Acierto</div>
+          <div className="text-4xl font-black text-white">68%</div>
+        </div>
+        <div className="bg-slate-800 p-6 rounded-xl border border-slate-700 text-center">
+          <div className="text-slate-400 text-sm font-semibold mb-1 text-center">Efectividad IA</div>
+          <div className="text-4xl font-black text-purple-400">{calculateAIAccuracy()}%</div>
+        </div>
+      </div>
+
+      {/* Tabla */}
+      <div className="bg-slate-800 rounded-xl border border-slate-700 overflow-hidden shadow-2xl">
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-sm">
+            <thead className="bg-slate-900 text-slate-400">
+              <tr>
+                <th className="p-4 font-semibold">Fecha</th>
+                <th className="p-4 font-semibold">Juego</th>
+                <th className="p-4 font-semibold">Resultado</th>
+                <th className="p-4 font-semibold">Factor Clave</th>
+                <th className="p-4 font-semibold text-right">P/L</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-700">
+              {history.map(row => (
+                <tr key={row.id} className="hover:bg-slate-750 transition-colors">
+                  <td className="p-4 text-slate-300">{row.date}</td>
+                  <td className="p-4 font-bold text-white">{row.game}</td>
+                  <td className="p-4">
+                    {row.result === 'Ganada' ? 
+                      <span className="flex items-center gap-1 text-emerald-400"><CheckCircle size={16}/> Ganada</span> : 
+                      <span className="flex items-center gap-1 text-red-400"><XCircle size={16}/> Perdida</span>
+                    }
+                  </td>
+                  <td className="p-4 text-slate-400 italic">"{row.detail}"</td>
+                  <td className={`p-4 text-right font-black ${row.amount > 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                    {row.amount > 0 ? '+' : ''}${row.amount}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+
+  const renderPitchers = () => (
+    <div className="animate-fadeIn">
+      <h2 className="text-2xl font-bold mb-6 flex items-center gap-2"><Users className="text-orange-400" /> Directorio de Pitchers Elite</h2>
+      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
+        {pitchersData.map((pitcher, i) => (
+          <div key={i} className="bg-slate-800 rounded-xl p-6 border border-slate-700 relative hover:border-orange-500/50 transition-colors">
+            <div className="absolute top-0 right-0 bg-slate-900 text-orange-400 px-3 py-1 rounded-bl-lg font-mono font-bold text-sm border-b border-l border-slate-700">
+              ERA: {pitcher.era}
+            </div>
+            <div className="flex items-center gap-4 mb-4">
+              <div className="w-12 h-12 bg-slate-700 rounded-full flex items-center justify-center text-xl font-black text-slate-300">
+                {pitcher.name.charAt(0)}
+              </div>
+              <div>
+                <h3 className="text-xl font-bold text-white">{pitcher.name}</h3>
+                <span className="text-sm font-semibold text-slate-400">{pitcher.team}</span>
+              </div>
+            </div>
+            <div className="bg-slate-900 p-3 rounded-lg border border-slate-700 text-sm text-slate-300">
+              <strong className="text-orange-400 block mb-1">Tendencia:</strong>
+              {pitcher.trend}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="flex h-screen bg-slate-950 text-slate-100 font-sans overflow-hidden">
+      <aside className="w-64 bg-slate-900 border-r border-slate-800 flex flex-col">
+        <div className="p-6 border-b border-slate-800">
+          <h1 className="text-2xl font-black text-transparent bg-clip-text bg-gradient-to-r from-blue-400 to-purple-500 flex items-center gap-2">
+            <Trophy size={24} className="text-blue-400"/> MLB Tracker
+          </h1>
+        </div>
+        <nav className="flex-1 p-4 space-y-2">
+          <button onClick={() => setActiveTab('dashboard')} className={`w-full flex items-center gap-3 px-4 py-3 rounded-lg font-semibold transition-all ${activeTab === 'dashboard' ? 'bg-blue-600 text-white shadow-lg shadow-blue-500/20' : 'text-slate-400 hover:bg-slate-800'}`}>
+            <Activity size={20} /> Hoy en Vivo
+          </button>
+          <button onClick={() => setActiveTab('analisis')} className={`w-full flex items-center gap-3 px-4 py-3 rounded-lg font-semibold transition-all ${activeTab === 'analisis' ? 'bg-purple-600 text-white shadow-lg shadow-purple-500/20' : 'text-slate-400 hover:bg-slate-800'}`}>
+            <BrainCircuit size={20} /> Análisis IA
+          </button>
+          <button onClick={() => setActiveTab('historial')} className={`w-full flex items-center gap-3 px-4 py-3 rounded-lg font-semibold transition-all ${activeTab === 'historial' ? 'bg-emerald-600 text-white shadow-lg shadow-emerald-500/20' : 'text-slate-400 hover:bg-slate-800'}`}>
+            <LineChart size={20} /> Mi Historial
+          </button>
+          <button onClick={() => setActiveTab('pitchers')} className={`w-full flex items-center gap-3 px-4 py-3 rounded-lg font-semibold transition-all ${activeTab === 'pitchers' ? 'bg-orange-600 text-white shadow-lg shadow-orange-500/20' : 'text-slate-400 hover:bg-slate-800'}`}>
+            <Users size={20} /> Pitchers Elite
+          </button>
+        </nav>
+      </aside>
+
+      <main className="flex-1 overflow-y-auto p-8 relative scroll-smooth">
+        {activeTab === 'dashboard' && renderDashboard()}
+        {activeTab === 'analisis' && renderAnalisis()}
+        {activeTab === 'historial' && renderHistorial()}
+        {activeTab === 'pitchers' && renderPitchers()}
+      </main>
+
+      {/* Modal Apuesta */}
+      {showBetModal && (
+        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 z-50 animate-fadeIn">
+          <div className="bg-slate-800 rounded-xl p-6 w-full max-w-md border border-slate-600 shadow-2xl">
+            <h3 className="text-xl font-bold mb-4">Registrar Apuesta Simulada</h3>
+            <div className="bg-slate-900 p-4 rounded-lg mb-4 text-center font-bold text-blue-400 border border-blue-500/30">
+              {selectedGame.away} @ {selectedGame.home}
+            </div>
+            <form onSubmit={handlePlaceBet}>
+              <label className="block text-slate-400 text-xs font-bold mb-2 uppercase">Monto a apostar</label>
+              <div className="relative mb-6">
+                <DollarSign size={18} className="absolute left-3 top-3.5 text-slate-500" />
+                <input type="number" value={betAmountInput} onChange={(e) => setBetAmountInput(e.target.value)} className="w-full bg-slate-950 border border-slate-600 rounded-lg py-3 pl-10 pr-3 focus:outline-none focus:border-blue-500" placeholder="0.00" required />
+              </div>
+              <div className="flex gap-3">
+                <button type="button" onClick={() => setShowBetModal(false)} className="flex-1 bg-slate-700 py-2 rounded-lg font-bold hover:bg-slate-600 transition-all">Cancelar</button>
+                <button type="submit" className="flex-1 bg-blue-600 py-2 rounded-lg font-bold hover:bg-blue-500 transition-all shadow-lg shadow-blue-500/20">Confirmar</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
